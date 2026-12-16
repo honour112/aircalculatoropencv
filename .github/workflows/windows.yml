@@ -1,0 +1,63 @@
+name: Build Air Calculator for Windows
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download official OpenCV Windows SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'opencv-4.11.0-windows.exe'
+          curl.exe --fail --location --retry 2 'https://github.com/opencv/opencv/releases/download/4.11.0/opencv-4.11.0-windows.exe' --output $archive
+          if ($LASTEXITCODE -ne 0) { throw 'OpenCV download failed' }
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($hash -ne '7c9d1c0b70db1b1952cc815252fced9a07f51267563cf3eaa1674d734c49b8e4') { throw 'OpenCV checksum mismatch' }
+          & 7z x $archive "-o$env:RUNNER_TEMP\opencv-sdk" -y
+          if ($LASTEXITCODE -ne 0) { throw 'OpenCV extraction failed' }
+      - name: Compile and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Join-Path $env:RUNNER_TEMP 'opencv-sdk\opencv\build'
+          $bin = Get-ChildItem $sdk -Recurse -Filter opencv_world4110.dll | Select-Object -First 1
+          if (!$bin) { throw 'Cannot locate the x64 OpenCV release DLL' }
+          $lib = Get-ChildItem $sdk -Recurse -Filter opencv_world4110.lib | Select-Object -First 1
+          if (!$lib) { throw 'Cannot locate the x64 OpenCV release import library' }
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 "-DOpenCV_DIR=$sdk"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build build --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build\Release\AirCalculator.exe dist
+          Copy-Item $bin.FullName dist
+          Get-ChildItem $sdk -Recurse -Filter 'opencv_videoio_ffmpeg*_64.dll' | Select-Object -First 1 | Copy-Item -Destination dist
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $redist = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\Microsoft.VC143.CRT') } | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$redist) { throw 'Microsoft VC++ redistributable runtime files missing' }
+          Copy-Item (Join-Path $redist.FullName 'x64\Microsoft.VC143.CRT\*.dll') dist
+          Copy-Item README.txt dist
+          New-Item -ItemType Directory -Force dist\Source_Code | Out-Null
+          Copy-Item main.cpp,CMakeLists.txt dist\Source_Code
+          Get-ChildItem (Split-Path $sdk) -Filter 'LICENSE*' | Copy-Item -Destination dist
+          Get-ChildItem $sdk -Filter 'LICENSE*' | Copy-Item -Destination dist
+          Push-Location dist
+          try {
+            & .\AirCalculator.exe --self-test
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed the arithmetic smoke test' }
+          } finally { Pop-Location }
+      - name: Upload portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirCalculator-Portable-Windows-x64
+          path: dist/
+          compression-level: 6
+          if-no-files-found: error
