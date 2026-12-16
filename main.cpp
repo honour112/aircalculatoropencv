@@ -53,7 +53,7 @@ static double clockNow(){
 }
 static float length(Point2f a){return std::sqrt(a.x*a.x+a.y*a.y);}
 
-class Tracker {
+class CalibratedHandTracker {
     bool ready_=false, marker_=false, have=false;
     Vec3f sample{0,0,0};
     Point2f filtered{0,0};
@@ -171,7 +171,7 @@ public:
 
 struct Button{ Rect rect; string label; };
 class App{
-    Calculator calc; Tracker tracker; Dwell dwell;
+    Calculator calc; CalibratedHandTracker tracker; Dwell dwell;
     VideoCapture camera; Mat lastFrame;
     vector<Button> keys;
     string status="Calibrez votre main";
@@ -305,7 +305,7 @@ int main(int argc,char** argv){
         for(auto test:tests){Calculator c;c.press(test.a);c.press(test.op);c.press(test.b);c.press("=");if(c.display()!=test.expected)return 2;}
         Dwell d;if(d.update(4,1)!=-1||d.update(4,1.4)!=-1||d.update(4,1.81)!=4||d.update(4,3)!=-1)return 3;
         if(d.update(5,3.1)!=-1||d.update(5,4)!=5)return 4;
-        Tracker tracker; tracker.mode(true);
+        CalibratedHandTracker tracker; tracker.mode(true);
         Mat demo(360,480,CV_8UC3,Scalar(17,32,45));rectangle(demo,Rect(320,164,32,32),Scalar(10,235,230),FILLED);
         if(!tracker.calibrate(demo,Point(336,180)))return 5;
         Mat mask;vector<Point> contour;Point2f point;bool pointing=false;
