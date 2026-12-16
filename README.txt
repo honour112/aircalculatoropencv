@@ -1,14 +1,19 @@
-AIR CALCULATOR - POO TP L2IN - NKWAMBI HONOUR KEBLE
+AIR CALCULATOR 2.0 - POO TP L2IN | NKWAMBI HONOUR KEBLE
+Windows 10/11 64 bits - ouvrir AirCalculator.exe avec les DLL dans le meme dossier.
 
-VERSION PORTABLE (Windows 10/11 64 bits)
-1. Extraire le fichier ZIP final dans un dossier.
-2. Ouvrir AirCalculator.exe. Garder les DLL dans le meme dossier.
-3. Autoriser la webcam dans les parametres Windows si necessaire.
-4. Lever l'index devant un fond uni. Maintenir le curseur sur une touche 0,85 seconde.
-5. Eloigner le doigt pour selectionner de nouveau la meme touche.
-6. Souris et clavier disponibles si la reconnaissance echoue. Q ou Esc pour quitter.
+1. Placez votre main a droite dans la video miroir, paume devant le carre jaune.
+2. Appuyez S (ou CALIBRER) lorsque la peau recouvre le carre.
+3. Levez votre index et deplacez-le sur la grille affichee dans la video.
+4. Maintenez le curseur sur une case pendant 0,8 seconde.
+5. Eloignez le curseur de la case pour recommencer. P : pause/reprendre.
+6. Si la main est difficile a suivre, appuyez M pour le mode marqueur : utilisez
+   un petit objet de couleur vive, contraste avec la piece, sur votre index.
+   Recouvrez le carre jaune avec cet objet et appuyez S pour calibrer.
+7. Souris et clavier disponibles; Q/Echap pour quitter. V : masque de diagnostic.
 
-La reconnaissance utilise la segmentation HSV, les contours, l'enveloppe convexe et une heuristique de detection du doigt. Elle depend de l'eclairage et du fond; ce n'est pas un modele de suivi de mains entraine. Tester la webcam avant la presentation. L'historique affiche la derniere expression.
-
-COMPILATION (uniquement sur GitHub Actions)
-Le workflow .github/workflows/windows.yml utilise le SDK OpenCV 4.11.0 officiel, MSVC et CMake sur un serveur Windows. Il produit un artifact AirCalculator-Portable-Windows-x64. Le professeur n'a rien a compiler.
+La reconnaissance se base sur une segmentation chromatique calibree, les contours,
+l'enveloppe convexe, un seuil de forme, le filtrage temporel et une validation
+par maintien. Ce n'est pas un modele neuronal. Utiliser un fond uni et une lumiere
+diffuse. La localisation de l'index est une approximation. Le test automatique
+verifie l'arithmetique, le maintien et la reconnaissance d'un marqueur synthetique.
+Tester en direct avec la webcam avant la presentation.
