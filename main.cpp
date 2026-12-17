@@ -1,5 +1,5 @@
 // POO TP - L2IN | NKWAMBI HONOUR KEBLE
-// Air Calculator 3.0 - neural hand landmarks and colour-marker fallback.
+// Air Calculator 3.1 - neural hand landmarks, wave-to-clear and colour-marker fallback.
 #include <opencv2/opencv.hpp>
 #include <opencv2/dnn.hpp>
 #include <filesystem>
@@ -25,7 +25,7 @@ public:
     string history;
     string display() const { return entry; }
     void press(const string& k) {
-        if(k=="C"){entry="0";op="";fresh=true;history="";return;}
+        if(k=="C"){entry="0";op="";lhs=0;fresh=true;history="";return;}
         if(k.size()==1 && isdigit(static_cast<unsigned char>(k[0]))){
             if(fresh||entry=="0"||entry=="Erreur")entry=k;
             else if(entry.size()<12)entry+=k;
@@ -270,36 +270,90 @@ public:
     }
 };
 
+
+// An intentional clear gesture: open at least three of the four long fingers,
+// move the whole palm horizontally, then reverse direction. No dwell key
+// may fire during an open-palm gesture.
+static bool isOpenPalm(const vector<Point2f>& j){
+    if(j.size()!=21)return false;
+    float scale=length(j[9]-j[0]);if(scale<12)return false;
+    int extended=0;
+    for(int b:{5,9,13,17}){
+        float span=length(j[b+3]-j[b]);
+        float chain=length(j[b+1]-j[b])+length(j[b+2]-j[b+1])+length(j[b+3]-j[b+2]);
+        if(chain>1&&span/chain>.76f&&length(j[b+3]-j[0])>length(j[b+1]-j[0])+scale*.10f)extended++;
+    }
+    return extended>=3;
+}
+static Point2f palmCenter(const vector<Point2f>& j){
+    return (j[0]+j[5]+j[9]+j[13]+j[17])*.2f;
+}
+class WaveClear {
+    bool active=false,locked=false;
+    int direction=0,samples=0;
+    float origin=0,extreme=0,originY=0,threshold=48;
+    double start=0,last=0;
+public:
+    void reset(){active=locked=false;direction=samples=0;start=last=0;}
+    int stage()const{return locked?3:!active?0:direction==0?1:2;}
+    bool update(bool open,Point2f center,float scale,double now){
+        if(!open){
+            if(active&&now-last>.30)reset();
+            return false;
+        }
+        if(active&&now-last>.45)reset();
+        last=now;
+        if(locked)return false;
+        if(!active||now-start>2.5||std::abs(center.y-originY)>80){
+            active=true;direction=0;samples=1;origin=extreme=center.x;originY=center.y;
+            start=now;threshold=std::clamp(scale*.65f,36.f,72.f);return false;
+        }
+        ++samples;
+        if(direction==0){
+            float dx=center.x-origin;
+            if(std::abs(dx)>=threshold&&samples>=3){direction=dx>0?1:-1;extreme=center.x;}
+            return false;
+        }
+        if(direction>0)extreme=std::max(extreme,center.x);else extreme=std::min(extreme,center.x);
+        if((extreme-center.x)*direction>=threshold&&now-start>=.20&&samples>=5){
+            locked=true;return true;
+        }
+        return false;
+    }
+};
+
 struct Button{ Rect rect; string label; };
 class App{
-    Calculator calc; CalibratedHandTracker tracker; NeuralHandTracker neural; Dwell dwell;
+    Calculator calc; CalibratedHandTracker tracker; NeuralHandTracker neural; Dwell dwell; WaveClear wave;
     bool useAI=false;
     VideoCapture camera; Mat lastFrame;
     vector<Button> keys;
     string status="Calibrez votre main";
-    int flash=-1; double flashUntil=0;
+    int flash=-1; double flashUntil=0,clearUntil=0;
     bool showMask=false,paused=false;
-    static const int W=1040,H=660;
+    static const int W=1040,H=710;
     const Point videoOrigin{20,110};
     void text(Mat& im,const string& s,Point p,double size=.6,Scalar c=Scalar(230,237,246),int thick=1){
         putText(im,s,p,FONT_HERSHEY_SIMPLEX,size,c,thick,LINE_AA);
     }
     void fill(Mat& im,Rect r,Scalar c){rectangle(im,r,c,FILLED);}
     int hit(Point p)const{for(int i=0;i<(int)keys.size();i++)if(keys[i].rect.contains(p))return i;return -1;}
-    void press(int k){if(k<0||k>15)return;calc.press(keys[k].label);flash=k;flashUntil=clockNow()+.22;}
+    void press(int k){if(k<0||k>15)return;calc.press(keys[k].label);flash=k;flashUntil=clockNow()+.22;
+        if(keys[k].label=="C"){clearUntil=clockNow()+1.6;status="Calcul et historique effaces";}
+    }
     void calibrate(Point p){
-        if(useAI){neural.reset();dwell.reset();paused=false;status="Suivi intelligent actif - levez l index";return;}
+        if(useAI){neural.reset();dwell.reset();wave.reset();paused=false;status="Suivi intelligent actif - levez l index";return;}
         if(tracker.calibrate(lastFrame,p)){
             dwell.reset();paused=false;status=tracker.marker()?"Marqueur calibre":"Main calibree";
         }else status="Calibration impossible : recouvrez le carre";
     }
-    void setMode(bool marker){tracker.mode(marker);useAI=!marker&&neural.ready();neural.reset();dwell.reset();paused=false;status=useAI?"Detection automatique - levez l index":marker?"Placez un objet colore sur le carre":"Placez votre paume sur le carre";}
+    void setMode(bool marker){tracker.mode(marker);useAI=!marker&&neural.ready();neural.reset();dwell.reset();wave.reset();paused=false;status=useAI?"Detection automatique - levez l index":marker?"Placez un objet colore sur le carre":"Placez votre paume sur le carre";}
     static void mouse(int event,int x,int y,int,void* context){
         if(event!=EVENT_LBUTTONDOWN)return;
         auto& self=*static_cast<App*>(context);
         if(x>=20&&x<170&&y>=528&&y<569){self.calibrate(Point(240,180));return;}
         if(x>=180&&x<329&&y>=528&&y<569){self.setMode(!self.tracker.marker());return;}
-        if(x>=340&&x<500&&y>=528&&y<569){self.paused=!self.paused;self.dwell.reset();return;}
+        if(x>=340&&x<500&&y>=528&&y<569){self.paused=!self.paused;self.dwell.reset();self.wave.reset();return;}
         // Click the sample point on the webcam to recalibrate immediately.
         Point p=Point(x,y)-self.videoOrigin;
         if(self.tracker.zone.contains(p)){self.calibrate(p);return;}
@@ -320,9 +374,9 @@ class App{
 public:
     void run(const string& base){
         useAI=neural.load(base);if(useAI)status="Detection automatique - levez l index";
-        string win="Air Calculator 3.0";
+        string win="Air Calculator 3.1";
         namedWindow(win,WINDOW_NORMAL|WINDOW_KEEPRATIO);
-        resizeWindow(win,1000,635);
+        resizeWindow(win,1000,683);
         setMouseCallback(win,mouse,this);
         #ifdef _WIN32
         camera.open(0,CAP_DSHOW);
@@ -336,12 +390,12 @@ public:
 
         while(true){
             Mat ui(H,W,CV_8UC3,Scalar(35,26,19));
-            text(ui,"AIR CALCULATOR 3.0",{20,39},1.05,Scalar(244,249,255),2);
+            text(ui,"AIR CALCULATOR 3.1",{20,39},1.05,Scalar(244,249,255),2);
             text(ui,"POO TP - L2IN | NKWAMBI HONOUR KEBLE",{20,69},.62,Scalar(177,203,219));
             text(ui,useAI?"MODE MAIN INTELLIGENT":tracker.marker()?"MODE MARQUEUR":"MODE MAIN COULEUR",{20,101},.58,Scalar(100,230,165),1);
             text(ui,"CALCULATRICE",{530,101},.58,Scalar(177,203,219));
             double t=clockNow();
-            Mat frame,mask;Point2f pointer;vector<Point> contour;bool pointing=false,tracked=false;
+            Mat frame,mask;Point2f pointer;vector<Point> contour;bool pointing=false,tracked=false,openPalm=false;
             if(camera.isOpened()&&camera.read(frame)&&!frame.empty()){
                 flip(frame,frame,1);resize(frame,frame,Size(480,360));lastFrame=frame.clone();
                 if(!paused){
@@ -352,10 +406,19 @@ public:
                     const auto& j=neural.joints();
                     if(j.size()==21){for(int base:{1,5,9,13,17}){line(frame,j[0],j[base],Scalar(80,210,120),2,LINE_AA);for(int k=base;k<base+3;k++)line(frame,j[k],j[k+1],Scalar(80,210,120),2,LINE_AA);}for(auto pt:j)circle(frame,pt,3,Scalar(220,245,255),FILLED,LINE_AA);}
                 }
+                // Open-palm movement never produces a digit; it is reserved for clearing.
+                if(useAI&&tracked&&!paused){
+                    const auto& j=neural.joints();
+                    openPalm=isOpenPalm(j);
+                    if(openPalm){
+                        dwell.reset();
+                        if(wave.update(true,palmCenter(j),length(j[9]-j[0]),t))press(12);
+                    }else wave.update(false,Point2f(),0,t);
+                }else wave.update(false,Point2f(),0,t);
                 // Draw a visible 4x4 control grid directly over the webcam.
                 Rect zone=tracker.zone;
                 if(!contour.empty()){vector<vector<Point>> cs{contour};drawContours(frame,cs,0,Scalar(80,220,110),2,LINE_AA,noArray(),INT_MAX,zone.tl());}
-                int key=(tracked&&pointing&&!paused)?zoneKey(pointer):-1;
+                int key=(tracked&&pointing&&!paused&&!openPalm)?zoneKey(pointer):-1;
                 int fired=dwell.update(key,t);
                 if(fired>=0){press(fired);status="Touche "+keys[fired].label+" selectionnee";}
                 for(int i=0;i<16;i++){
@@ -368,19 +431,24 @@ public:
                     rectangle(frame,tracker.sampleBox,Scalar(0,240,255),3);
                     text(frame,"CALIBRATION",{208,155},.55,Scalar(0,240,255),2);
                 }
-                if(tracked){circle(frame,pointer,7,pointing?Scalar(80,245,150):Scalar(50,190,255),2,LINE_AA);circle(frame,pointer,2,Scalar(255,255,255),-1);}
+                if(tracked&&!openPalm){circle(frame,pointer,7,pointing?Scalar(80,245,150):Scalar(50,190,255),2,LINE_AA);circle(frame,pointer,2,Scalar(255,255,255),-1);}
+                if(openPalm){
+                    rectangle(frame,Rect(40,292,400,48),Scalar(35,30,20),FILLED);
+                    text(frame,wave.stage()==3?"EFFACE !":wave.stage()==2?"Revenez dans l autre sens":"Paume ouverte : bougez lateralement",{49,323},.55,Scalar(90,245,180),2);
+                }
                 if(showMask&&!mask.empty()){Mat debug; cvtColor(mask,debug,COLOR_GRAY2BGR);debug.copyTo(frame(zone));}
                 frame.copyTo(ui(Rect(videoOrigin.x,videoOrigin.y,480,360)));
-            }else{fill(ui,Rect(videoOrigin.x,videoOrigin.y,480,360),Scalar(50,45,40));text(ui,"CAMERA INDISPONIBLE",{50,250},.78);text(ui,"Souris et clavier disponibles",{50,290},.62);dwell.update(-1,t);}
-            text(ui,paused?"PAUSE":(!useAI&&!tracker.ready())?"CALIBRATION REQUISE":tracked?(pointing?"CURSEUR ACTIF":"GESTE EN PAUSE"):"CHERCHE LA MAIN",{20,499},.66,Scalar(100,230,165),2);
+            }else{fill(ui,Rect(videoOrigin.x,videoOrigin.y,480,360),Scalar(50,45,40));text(ui,"CAMERA INDISPONIBLE",{50,250},.78);text(ui,"Souris et clavier disponibles",{50,290},.62);dwell.update(-1,t);wave.update(false,Point2f(),0,t);}
+            text(ui,paused?"PAUSE":(!useAI&&!tracker.ready())?"CALIBRATION REQUISE":tracked?(openPalm?"PAUME OUVERTE - EFFACER":pointing?"CURSEUR ACTIF":"GESTE EN PAUSE"):"CHERCHE LA MAIN",{20,499},.66,Scalar(100,230,165),2);
             fill(ui,Rect(20,528,150,41),Scalar(81,145,53));text(ui,"CALIBRER [S]",{29,554},.52);
             fill(ui,Rect(180,528,149,41),Scalar(104,75,55));text(ui,"MODE [M]",{191,554},.56);
             fill(ui,Rect(340,528,160,41),Scalar(104,75,55));text(ui,paused?"REPRENDRE [P]":"PAUSE [P]",{350,554},.52);
-            text(ui,useAI?"Levez l index; aucune calibration requise.":tracker.marker()?"Objet colore vif sur le carre; cliquez S.":"Paume sur le carre jaune; appuyez S.",{20,594},.53);
-            text(ui,"Index leve : viser une case pendant 0,8 s.",{20,619},.51);
-            text(ui,status.substr(0,53),{20,646},.49,Scalar(160,195,213));
+            text(ui,useAI?"1. Levez uniquement votre index.":tracker.marker()?"1. Objet colore sur le carre; appuyez S.":"1. Paume sur le carre jaune; appuyez S.",{20,594},.55);
+            text(ui,"2. Visez une touche et tenez 0,8 s.",{20,620},.55);
+            text(ui,"3. Changez de case pour continuer.",{20,646},.55);
+            text(ui,status.substr(0,53),{20,687},.50,Scalar(160,195,213));
             fill(ui,Rect(530,110,465,86),Scalar(66,50,35));
-            text(ui,calc.history.substr(0,35),{546,135},.53,Scalar(173,195,211));
+            text(ui,calc.history.empty()?"HISTORIQUE VIDE":calc.history.substr(0,35),{546,135},.53,Scalar(173,195,211));
             text(ui,calc.display(),{546,179},1.0,Scalar(246,252,255),2);
             for(int i=0;i<16;i++){
                 const auto& key=keys[i];
@@ -393,15 +461,19 @@ public:
                     if(bar>0)fill(ui,Rect(key.rect.x,key.rect.y+key.rect.height-6,bar,6),Scalar(95,235,155));
                 }
             }
-            text(ui,"Sortie : Q ou Echap | Clavier : 0-9 + - * /",{530,616},.49);
-            text(ui,"Maintenir 0,8 s pour valider un chiffre.",{530,641},.5,Scalar(162,195,213));
+            fill(ui,Rect(530,584,465,80),t<clearUntil?Scalar(58,128,54):Scalar(68,50,35));
+            text(ui,t<clearUntil?"CALCUL ET HISTORIQUE EFFACES":useAI?"EFFACER : PAUME OUVERTE":"EFFACER : TOUCHE C",{546,608},.56,Scalar(230,245,255),2);
+            text(ui,useAI?"Bougez gauche-droite puis revenez.":"Utilisez la touche C pour effacer.",{546,632},.53);
+            text(ui,"Ou appuyez C au clavier / sur la grille.",{546,652},.46,Scalar(182,211,226));
+            text(ui,"Q / Echap : quitter  |  P : pause  |  M : mode",{530,687},.47);
             imshow(win,ui);
             int k=waitKey(16);
             if(k==27||k=='q'||getWindowProperty(win,WND_PROP_VISIBLE)<1)break;
             if(k=='s'||k=='S')calibrate(Point(240,180));
             else if(k=='m'||k=='M')setMode(!tracker.marker());
-            else if(k=='p'||k=='P'){paused=!paused;dwell.reset();}
+            else if(k=='p'||k=='P'){paused=!paused;dwell.reset();wave.reset();}
             else if(k=='v'||k=='V')showMask=!showMask;
+            else if(k=='c'||k=='C'){press(12);dwell.reset();wave.reset();}
             else if(k>='0'&&k<='9')calc.press(string(1,char(k)));
             else if(k=='+'||k=='-'||k=='*'||k=='/'||k=='='||k=='C'||k=='c'||k==13)calc.press(k==13?"=":k=='c'?"C":string(1,char(k)));
         }
@@ -421,7 +493,17 @@ int main(int argc,char** argv){
         if(!tracker.calibrate(demo,Point(240,180)))return 5;
         Mat mask;vector<Point> contour;Point2f point;bool pointing=false;
         if(!tracker.update(demo,point,mask,contour,pointing)||!pointing||length(point-Point2f(240,180))>8)return 6;
-        puts("Air Calculator: arithmetic, dwell and synthetic marker tests passed.");return 0;
+        Calculator clearTest;clearTest.press("7");clearTest.press("+");clearTest.press("2");clearTest.press("=");clearTest.press("C");if(clearTest.display()!="0"||!clearTest.history.empty())return 10;
+        vector<Point2f> palmTest(21,Point2f(240,240));
+        for(int finger=0;finger<4;finger++){int b=5+4*finger;float x=206+22.f*finger;for(int k=0;k<4;k++)palmTest[b+k]=Point2f(x,180-23.f*k);}
+        if(!isOpenPalm(palmTest))return 14;
+        for(int b:{9,13,17})palmTest[b+3]=palmTest[b];
+        if(isOpenPalm(palmTest))return 15;
+        WaveClear wc;
+        for(int i=0;i<5;i++)if(wc.update(false,Point2f(100+i*30,150),60,10+i*.1))return 11;
+        if(wc.update(true,{100,150},60,20)||wc.update(true,{120,150},60,20.1)||wc.update(true,{160,150},60,20.2)||wc.update(true,{185,150},60,20.3)||!wc.update(true,{130,150},60,20.4)||wc.update(true,{90,150},60,20.5))return 12;
+        wc.reset();for(int i=0;i<6;i++)if(wc.update(true,Point2f(100+i*20,150),60,30+i*.1))return 13;
+        puts("Air Calculator: arithmetic, history clear, dwell, marker and wave gesture tests passed.");return 0;
     }
     if(argc>1&&string(argv[1])=="--model-test"){
         NeuralHandTracker n;auto base=std::filesystem::absolute(argv[0]).parent_path().string();

@@ -72,7 +72,7 @@ jobs:
       - name: Upload portable application
         uses: actions/upload-artifact@v4
         with:
-          name: AirCalculator-3-Portable-Windows-x64
+          name: AirCalculator-31-Portable-Windows-x64
           path: dist/
           compression-level: 6
           if-no-files-found: error
