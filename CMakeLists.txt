@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(AirCalculator LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui videoio)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui videoio dnn)
 add_executable(AirCalculator main.cpp)
 target_include_directories(AirCalculator PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(AirCalculator PRIVATE ${OpenCV_LIBS})

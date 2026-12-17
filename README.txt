@@ -1,19 +1,14 @@
-AIR CALCULATOR 2.0 - POO TP L2IN | NKWAMBI HONOUR KEBLE
-Windows 10/11 64 bits - ouvrir AirCalculator.exe avec les DLL dans le meme dossier.
+AIR CALCULATOR 3.0 - POO TP L2IN | NKWAMBI HONOUR KEBLE
+Windows 10/11 64 bits. Extract the entire ZIP; keep models/ and DLLs next to AirCalculator.exe. No internet or compiler required at runtime.
 
-1. Placez votre main a droite dans la video miroir, paume devant le carre jaune.
-2. Appuyez S (ou CALIBRER) lorsque la peau recouvre le carre.
-3. Levez votre index et deplacez-le sur la grille affichee dans la video.
-4. Maintenez le curseur sur une case pendant 0,8 seconde.
-5. Eloignez le curseur de la case pour recommencer. P : pause/reprendre.
-6. Si la main est difficile a suivre, appuyez M pour le mode marqueur : utilisez
-   un petit objet de couleur vive, contraste avec la piece, sur votre index.
-   Recouvrez le carre jaune avec cet objet et appuyez S pour calibrer.
-7. Souris et clavier disponibles; Q/Echap pour quitter. V : masque de diagnostic.
+GESTURE MODE (default)
+1. Start AirCalculator.exe. Sit in front of the camera with diffuse lighting.
+2. Hold one hand upright, index finger raised, palm visible; move the index tip into a square on the camera grid.
+3. Hold the index still on a square for 0.8 seconds to select it. The progress bar confirms selection. Lower your index or move to another square before selecting again.
+4. P pauses/resumes. M switches to colour marker mode. For marker mode, place a brightly coloured marker on the central yellow square, press S and move the marker across the grid. M returns to intelligent hand mode.
+5. Mouse and keyboard are also available. Q or Escape exits.
 
-La reconnaissance se base sur une segmentation chromatique calibree, les contours,
-l'enveloppe convexe, un seuil de forme, le filtrage temporel et une validation
-par maintien. Ce n'est pas un modele neuronal. Utiliser un fond uni et une lumiere
-diffuse. La localisation de l'index est une approximation. Le test automatique
-verifie l'arithmetique, le maintien et la reconnaissance d'un marqueur synthetique.
-Tester en direct avec la webcam avant la presentation.
+TECHNICAL NOTES
+OpenCV DNN runs the OpenCV Zoo MediaPipe palm and 21-landmark hand pose ONNX models on the CPU. The index tip is smoothed and the selection requires multiple consistent observations and a dwell period. A calibrated colour tracker is a fallback. Models from https://github.com/opencv/opencv_zoo (Apache-2.0; license bundled in models/). All images remain local. The camera and lighting must be tested on the presentation laptop.
+
+TESTS: AirCalculator.exe --self-test and --model-test.

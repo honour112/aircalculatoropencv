@@ -1,6 +1,8 @@
 // POO TP - L2IN | NKWAMBI HONOUR KEBLE
-// Air Calculator 2.0 - calibrated vision and stable dwell selection.
+// Air Calculator 3.0 - neural hand landmarks and colour-marker fallback.
 #include <opencv2/opencv.hpp>
+#include <opencv2/dnn.hpp>
+#include <filesystem>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -60,8 +62,8 @@ class CalibratedHandTracker {
     double lastSeen=0;
 public:
     // Active zone is shown directly on the mirrored camera image.
-    const Rect zone{204,12,264,336};
-    const Rect sampleBox{324,168,24,24};
+    const Rect zone{32,16,416,328};
+    const Rect sampleBox{228,168,24,24};
     bool ready() const{return ready_;}
     bool marker() const{return marker_;}
     void mode(bool marker){marker_=marker;ready_=false;have=false;}
@@ -149,11 +151,109 @@ public:
     }
 };
 
+// OpenCV Zoo MediaPipe models (Apache-2.0). Model preprocessing and anchor layout
+// adapted from the OpenCV Zoo palm detector and hand pose reference implementations.
+class NeuralHandTracker {
+    dnn::Net palm, hand;
+    bool available_=false, have=false;
+    Point2f smooth{}, lastPalm{};
+    double last=0;
+    vector<Point2f> anchors;
+    vector<Point2f> joints_;
+    static Mat input(Mat bgr, int size){
+        Mat resized, rgb; resize(bgr,resized,Size(size,size)); cvtColor(resized,rgb,COLOR_BGR2RGB);
+        rgb.convertTo(rgb,CV_32F,1.0/255.0);
+        int dims[]={1,size,size,3};
+        return Mat(4,dims,CV_32F,rgb.ptr<float>()).clone();
+    }
+    static Point2f transformPoint(const Mat& a,Point2f p){
+        return Point2f(float(a.at<double>(0,0)*p.x+a.at<double>(0,1)*p.y+a.at<double>(0,2)),
+                       float(a.at<double>(1,0)*p.x+a.at<double>(1,1)*p.y+a.at<double>(1,2)));
+    }
+    static float sigmoid(float x){return 1.f/(1.f+std::exp(-std::clamp(x,-50.f,50.f)));}
+public:
+    bool load(const string& base){
+        try {
+            palm=dnn::readNet(base+"/models/palm.onnx");
+            hand=dnn::readNet(base+"/models/hand.onnx");
+            for(int n:{24,12})for(int y=0;y<n;y++)for(int x=0;x<n;x++)
+                for(int i=0;i<(n==24?2:6);i++)anchors.emplace_back((x+.5f)/n,(y+.5f)/n);
+            available_=!palm.empty()&&!hand.empty()&&anchors.size()==2016;
+        }catch(const cv::Exception& e){fprintf(stderr,"Hand models unavailable: %s\n",e.what());}
+        return available_;
+    }
+    bool ready()const{return available_;}
+    bool testHandNetwork(){
+        try{
+            Mat blank(224,224,CV_8UC3,Scalar(0,0,0));hand.setInput(input(blank,224));
+            vector<Mat> out;hand.forward(out,hand.getUnconnectedOutLayersNames());
+            return out.size()==4&&out[0].total()==63&&out[1].total()==1;
+        }catch(const cv::Exception& e){fprintf(stderr,"%s\n",e.what());return false;}
+    }
+    void reset(){have=false;joints_.clear();}
+    const vector<Point2f>& joints()const{return joints_;}
+    bool update(const Mat& frame,Point2f& pointer,bool& pointing){
+        pointing=false;joints_.clear();
+        if(!available_||frame.empty())return false;
+        try{
+            const float ratio=192.f/max(frame.cols,frame.rows);
+            const int w=int(frame.cols*ratio),h=int(frame.rows*ratio),left=(192-w)/2,top=(192-h)/2;
+            Mat small, padded;resize(frame,small,Size(w,h));copyMakeBorder(small,padded,top,192-h-top,left,192-w-left,BORDER_CONSTANT);
+            palm.setInput(input(padded,192));vector<Mat> outputs;palm.forward(outputs,palm.getUnconnectedOutLayersNames());
+            const Mat *boxes=nullptr,*scores=nullptr;
+            for(const auto& m:outputs){if(m.total()==2016*18)boxes=&m;else if(m.total()==2016)scores=&m;}
+            if(!boxes||!scores)return false;
+            const float* b=boxes->ptr<float>();const float* s=scores->ptr<float>();
+            double now=clockNow(); float best=-1;int selected=-1;
+            for(int i=0;i<2016;i++){
+                float conf=sigmoid(s[i]);if(conf<.65f)continue;
+                Point2f c((b[18*i]+anchors[i].x*192-left)/ratio,(b[18*i+1]+anchors[i].y*192-top)/ratio);
+                float score=conf;
+                if(have&&now-last<.8)score-=min(.25f,length(c-lastPalm)/600.f);
+                if(score>best){best=score;selected=i;}
+            }
+            if(selected<0){if(now-last>.35)have=false;return false;}
+            const float* v=b+18*selected;Point2f anchor=anchors[selected]*192.f;
+            Point2f center((v[0]+anchor.x-left)/ratio,(v[1]+anchor.y-top)/ratio);
+            vector<Point2f> lm;
+            for(int k=0;k<7;k++)lm.emplace_back((v[4+2*k]+anchor.x-left)/ratio,(v[5+2*k]+anchor.y-top)/ratio);
+            Point2f dir=lm[2]-lm[0];if(length(dir)<6)return false;
+            double angle=(CV_PI/2-atan2(-dir.y,dir.x))*180/CV_PI;
+            Mat rot=getRotationMatrix2D(center,angle,1);
+            float minx=1e6f,miny=1e6f,maxx=-1e6f,maxy=-1e6f;
+            for(auto pt:lm){pt=transformPoint(rot,pt);minx=min(minx,pt.x);maxx=max(maxx,pt.x);miny=min(miny,pt.y);maxy=max(maxy,pt.y);}
+            float width=maxx-minx,height=maxy-miny,side=max(width,height)*3.f;
+            if(side<35||side>1500)return false;
+            Point2f cropCenter((minx+maxx)/2,(miny+maxy)/2-.4f*height);
+            double scale=224./side;
+            rot.at<double>(0,0)*=scale;rot.at<double>(0,1)*=scale;
+            rot.at<double>(1,0)*=scale;rot.at<double>(1,1)*=scale;
+            rot.at<double>(0,2)=rot.at<double>(0,2)*scale+112-cropCenter.x*scale;
+            rot.at<double>(1,2)=rot.at<double>(1,2)*scale+112-cropCenter.y*scale;
+            Mat crop;warpAffine(frame,crop,rot,Size(224,224),INTER_LINEAR,BORDER_CONSTANT);
+            hand.setInput(input(crop,224));outputs.clear();hand.forward(outputs,hand.getUnconnectedOutLayersNames());
+            if(outputs.size()!=4||outputs[0].total()!=63||outputs[1].total()!=1)return false;
+            float confidence=outputs[1].ptr<float>()[0];if(!std::isfinite(confidence)||confidence<.65f)return false;
+            Mat inv;invertAffineTransform(rot,inv);const float* coords=outputs[0].ptr<float>();
+            for(int i=0;i<21;i++){Point2f p=transformPoint(inv,Point2f(coords[3*i],coords[3*i+1]));if(!std::isfinite(p.x)||!std::isfinite(p.y))return false;joints_.push_back(p);}
+            float palmSize=length(joints_[9]-joints_[0]);
+            if(palmSize<12.f)return false;
+            // Index extended relative to its two joints, independent of skin colour.
+            pointing=length(joints_[8]-joints_[5])>length(joints_[6]-joints_[5])*1.45f
+                && length(joints_[8]-joints_[0])>palmSize*1.15f;
+            Point2f tip=joints_[8];
+            if(!have||now-last>.5)smooth=tip;
+            else {auto delta=tip-smooth;float d=length(delta);if(d>2)smooth+=delta*(d>32?.65f:.28f);}
+            have=true;last=now;lastPalm=center;pointer=smooth;return true;
+        }catch(const cv::Exception& e){fprintf(stderr,"Hand inference failed: %s\n",e.what());available_=false;return false;}
+    }
+};
+
 class Dwell {
-    int candidate=-1,locked=-1;
+    int candidate=-1,locked=-1,observations=0;
     double start=0,lastGood=0;
 public:
-    void reset(){candidate=locked=-1;start=lastGood=0;}
+    void reset(){candidate=locked=-1;observations=0;start=lastGood=0;}
     int hover() const{return candidate;}
     int selected() const{return locked;}
     double progress(double t) const{return candidate<0||candidate==locked?0.0:std::clamp((t-start)/.8,0.0,1.0);}
@@ -163,15 +263,17 @@ public:
             return -1;
         }
         lastGood=t;
-        if(key!=candidate){candidate=key;start=t;if(locked!=key)locked=-1;return -1;}
-        if(locked!=key&&t-start>=.8){locked=key;return key;}
+        if(key!=candidate){candidate=key;start=t;observations=1;if(locked!=key)locked=-1;return -1;}
+        ++observations;
+        if(locked!=key&&t-start>=.8&&observations>=3){locked=key;return key;}
         return -1;
     }
 };
 
 struct Button{ Rect rect; string label; };
 class App{
-    Calculator calc; CalibratedHandTracker tracker; Dwell dwell;
+    Calculator calc; CalibratedHandTracker tracker; NeuralHandTracker neural; Dwell dwell;
+    bool useAI=false;
     VideoCapture camera; Mat lastFrame;
     vector<Button> keys;
     string status="Calibrez votre main";
@@ -186,15 +288,16 @@ class App{
     int hit(Point p)const{for(int i=0;i<(int)keys.size();i++)if(keys[i].rect.contains(p))return i;return -1;}
     void press(int k){if(k<0||k>15)return;calc.press(keys[k].label);flash=k;flashUntil=clockNow()+.22;}
     void calibrate(Point p){
+        if(useAI){neural.reset();dwell.reset();paused=false;status="Suivi intelligent actif - levez l index";return;}
         if(tracker.calibrate(lastFrame,p)){
             dwell.reset();paused=false;status=tracker.marker()?"Marqueur calibre":"Main calibree";
         }else status="Calibration impossible : recouvrez le carre";
     }
-    void setMode(bool marker){tracker.mode(marker);dwell.reset();paused=false;status=marker?"Placez un objet colore sur le carre":"Placez votre paume sur le carre";}
+    void setMode(bool marker){tracker.mode(marker);useAI=!marker&&neural.ready();neural.reset();dwell.reset();paused=false;status=useAI?"Detection automatique - levez l index":marker?"Placez un objet colore sur le carre":"Placez votre paume sur le carre";}
     static void mouse(int event,int x,int y,int,void* context){
         if(event!=EVENT_LBUTTONDOWN)return;
         auto& self=*static_cast<App*>(context);
-        if(x>=20&&x<170&&y>=528&&y<569){self.calibrate(Point(336,180));return;}
+        if(x>=20&&x<170&&y>=528&&y<569){self.calibrate(Point(240,180));return;}
         if(x>=180&&x<329&&y>=528&&y<569){self.setMode(!self.tracker.marker());return;}
         if(x>=340&&x<500&&y>=528&&y<569){self.paused=!self.paused;self.dwell.reset();return;}
         // Click the sample point on the webcam to recalibrate immediately.
@@ -215,8 +318,9 @@ class App{
         return row*4+col;
     }
 public:
-    void run(){
-        string win="Air Calculator 2.0";
+    void run(const string& base){
+        useAI=neural.load(base);if(useAI)status="Detection automatique - levez l index";
+        string win="Air Calculator 3.0";
         namedWindow(win,WINDOW_NORMAL|WINDOW_KEEPRATIO);
         resizeWindow(win,1000,635);
         setMouseCallback(win,mouse,this);
@@ -232,15 +336,22 @@ public:
 
         while(true){
             Mat ui(H,W,CV_8UC3,Scalar(35,26,19));
-            text(ui,"AIR CALCULATOR 2.0",{20,39},1.05,Scalar(244,249,255),2);
+            text(ui,"AIR CALCULATOR 3.0",{20,39},1.05,Scalar(244,249,255),2);
             text(ui,"POO TP - L2IN | NKWAMBI HONOUR KEBLE",{20,69},.62,Scalar(177,203,219));
-            text(ui,tracker.marker()?"MODE MARQUEUR":"MODE MAIN",{20,101},.58,Scalar(100,230,165),1);
+            text(ui,useAI?"MODE MAIN INTELLIGENT":tracker.marker()?"MODE MARQUEUR":"MODE MAIN COULEUR",{20,101},.58,Scalar(100,230,165),1);
             text(ui,"CALCULATRICE",{530,101},.58,Scalar(177,203,219));
             double t=clockNow();
             Mat frame,mask;Point2f pointer;vector<Point> contour;bool pointing=false,tracked=false;
             if(camera.isOpened()&&camera.read(frame)&&!frame.empty()){
                 flip(frame,frame,1);resize(frame,frame,Size(480,360));lastFrame=frame.clone();
-                if(!paused)tracked=tracker.update(frame,pointer,mask,contour,pointing);
+                if(!paused){
+                    if(useAI){tracked=neural.update(frame,pointer,pointing);if(!neural.ready()){setMode(true);status="Mode marqueur de secours";}}
+                    else tracked=tracker.update(frame,pointer,mask,contour,pointing);
+                }
+                if(useAI&&tracked){
+                    const auto& j=neural.joints();
+                    if(j.size()==21){for(int base:{1,5,9,13,17}){line(frame,j[0],j[base],Scalar(80,210,120),2,LINE_AA);for(int k=base;k<base+3;k++)line(frame,j[k],j[k+1],Scalar(80,210,120),2,LINE_AA);}for(auto pt:j)circle(frame,pt,3,Scalar(220,245,255),FILLED,LINE_AA);}
+                }
                 // Draw a visible 4x4 control grid directly over the webcam.
                 Rect zone=tracker.zone;
                 if(!contour.empty()){vector<vector<Point>> cs{contour};drawContours(frame,cs,0,Scalar(80,220,110),2,LINE_AA,noArray(),INT_MAX,zone.tl());}
@@ -253,7 +364,7 @@ public:
                     else rectangle(frame,g,Scalar(235,235,235),1);
                     text(frame,keys[i].label,g.tl()+Point(5,16),.5,Scalar(255,255,255),1);
                 }
-                if(!tracker.ready()){
+                if(!useAI&&!tracker.ready()){
                     rectangle(frame,tracker.sampleBox,Scalar(0,240,255),3);
                     text(frame,"CALIBRATION",{208,155},.55,Scalar(0,240,255),2);
                 }
@@ -261,11 +372,11 @@ public:
                 if(showMask&&!mask.empty()){Mat debug; cvtColor(mask,debug,COLOR_GRAY2BGR);debug.copyTo(frame(zone));}
                 frame.copyTo(ui(Rect(videoOrigin.x,videoOrigin.y,480,360)));
             }else{fill(ui,Rect(videoOrigin.x,videoOrigin.y,480,360),Scalar(50,45,40));text(ui,"CAMERA INDISPONIBLE",{50,250},.78);text(ui,"Souris et clavier disponibles",{50,290},.62);dwell.update(-1,t);}
-            text(ui,paused?"PAUSE":!tracker.ready()?"CALIBRATION REQUISE":tracked?(pointing?"CURSEUR ACTIF":"GESTE EN PAUSE"):"CHERCHE LA MAIN",{20,499},.66,Scalar(100,230,165),2);
+            text(ui,paused?"PAUSE":(!useAI&&!tracker.ready())?"CALIBRATION REQUISE":tracked?(pointing?"CURSEUR ACTIF":"GESTE EN PAUSE"):"CHERCHE LA MAIN",{20,499},.66,Scalar(100,230,165),2);
             fill(ui,Rect(20,528,150,41),Scalar(81,145,53));text(ui,"CALIBRER [S]",{29,554},.52);
             fill(ui,Rect(180,528,149,41),Scalar(104,75,55));text(ui,"MODE [M]",{191,554},.56);
             fill(ui,Rect(340,528,160,41),Scalar(104,75,55));text(ui,paused?"REPRENDRE [P]":"PAUSE [P]",{350,554},.52);
-            text(ui,tracker.marker()?"Objet colore vif sur le carre; cliquez S.":"Paume sur le carre jaune; appuyez S.",{20,594},.53);
+            text(ui,useAI?"Levez l index; aucune calibration requise.":tracker.marker()?"Objet colore vif sur le carre; cliquez S.":"Paume sur le carre jaune; appuyez S.",{20,594},.53);
             text(ui,"Index leve : viser une case pendant 0,8 s.",{20,619},.51);
             text(ui,status.substr(0,53),{20,646},.49,Scalar(160,195,213));
             fill(ui,Rect(530,110,465,86),Scalar(66,50,35));
@@ -287,7 +398,7 @@ public:
             imshow(win,ui);
             int k=waitKey(16);
             if(k==27||k=='q'||getWindowProperty(win,WND_PROP_VISIBLE)<1)break;
-            if(k=='s'||k=='S')calibrate(Point(336,180));
+            if(k=='s'||k=='S')calibrate(Point(240,180));
             else if(k=='m'||k=='M')setMode(!tracker.marker());
             else if(k=='p'||k=='P'){paused=!paused;dwell.reset();}
             else if(k=='v'||k=='V')showMask=!showMask;
@@ -304,15 +415,22 @@ int main(int argc,char** argv){
         Case tests[]={{"3","+","2","5"},{"7","-","9","-2"},{"8","*","4","32"},{"9","/","2","4.5"},{"1","/","0","Erreur"}};
         for(auto test:tests){Calculator c;c.press(test.a);c.press(test.op);c.press(test.b);c.press("=");if(c.display()!=test.expected)return 2;}
         Dwell d;if(d.update(4,1)!=-1||d.update(4,1.4)!=-1||d.update(4,1.81)!=4||d.update(4,3)!=-1)return 3;
-        if(d.update(5,3.1)!=-1||d.update(5,4)!=5)return 4;
+        if(d.update(5,3.1)!=-1||d.update(5,3.5)!=-1||d.update(5,4)!=5)return 4;
         CalibratedHandTracker tracker; tracker.mode(true);
-        Mat demo(360,480,CV_8UC3,Scalar(17,32,45));rectangle(demo,Rect(320,164,32,32),Scalar(10,235,230),FILLED);
-        if(!tracker.calibrate(demo,Point(336,180)))return 5;
+        Mat demo(360,480,CV_8UC3,Scalar(17,32,45));rectangle(demo,Rect(224,164,32,32),Scalar(10,235,230),FILLED);
+        if(!tracker.calibrate(demo,Point(240,180)))return 5;
         Mat mask;vector<Point> contour;Point2f point;bool pointing=false;
-        if(!tracker.update(demo,point,mask,contour,pointing)||!pointing||length(point-Point2f(336,180))>8)return 6;
+        if(!tracker.update(demo,point,mask,contour,pointing)||!pointing||length(point-Point2f(240,180))>8)return 6;
         puts("Air Calculator: arithmetic, dwell and synthetic marker tests passed.");return 0;
     }
-    try{App app;app.run();}
+    if(argc>1&&string(argv[1])=="--model-test"){
+        NeuralHandTracker n;auto base=std::filesystem::absolute(argv[0]).parent_path().string();
+        if(!n.load(base)||!n.testHandNetwork())return 8;
+        Mat blank(360,480,CV_8UC3,Scalar(30,30,30));Point2f pt;bool pointing=false;
+        if(n.update(blank,pt,pointing)||!n.ready())return 9;
+        puts("Neural palm inference: blank frame rejected.");return 0;
+    }
+    try{App app;auto base=std::filesystem::absolute(argv[0]).parent_path().string();app.run(base);}
     catch(const exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
     return 0;
 }

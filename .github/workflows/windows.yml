@@ -49,15 +49,30 @@ jobs:
           Copy-Item main.cpp,CMakeLists.txt dist\Source_Code
           Get-ChildItem (Split-Path $sdk) -Filter 'LICENSE*' | Copy-Item -Destination dist
           Get-ChildItem $sdk -Filter 'LICENSE*' | Copy-Item -Destination dist
+          New-Item -ItemType Directory -Force dist\models | Out-Null
+          $models = @(
+            @{Path='palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx';File='palm.onnx';Hash='78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c'},
+            @{Path='handpose_estimation_mediapipe/handpose_estimation_mediapipe_2023feb.onnx';File='hand.onnx';Hash='db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c'}
+          )
+          foreach ($m in $models) {
+            $destination = Join-Path 'dist\models' $m.File
+            curl.exe --fail --location --retry 2 "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/$($m.Path)" --output $destination
+            if ($LASTEXITCODE -ne 0) { throw "Model download failed: $($m.File)" }
+            if ((Get-FileHash $destination -Algorithm SHA256).Hash -ne $m.Hash) { throw "Model checksum mismatch: $($m.File)" }
+          }
+          curl.exe --fail --location --retry 2 'https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/handpose_estimation_mediapipe/LICENSE' --output dist\models\LICENSE.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Model license download failed' }
           Push-Location dist
           try {
             & .\AirCalculator.exe --self-test
             if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed the arithmetic smoke test' }
+            & .\AirCalculator.exe --model-test
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged executable failed model inference test' }
           } finally { Pop-Location }
       - name: Upload portable application
         uses: actions/upload-artifact@v4
         with:
-          name: AirCalculator-Portable-Windows-x64
+          name: AirCalculator-3-Portable-Windows-x64
           path: dist/
           compression-level: 6
           if-no-files-found: error
